@@ -10,15 +10,14 @@ struct SoundSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("激励模式", isOn: $preferences.encouragementEnabled)
+                Toggle("激励提示音", isOn: $preferences.encouragementEnabled)
+                    .help("按住 ⌘Q 时播放逐渐增强的进度音。")
                     .accessibilityHint("持续按住 Command 和 Q 时播放轻柔渐强的进度提示音")
                 SoundVolumeControls(volume: $preferences.encouragementVolume, title: "激励提示音",
                     defaultVolume: FeedbackPreferences.defaultEncouragementVolume,
                     preview: previewEncouragement, reset: { preferences.resetEncouragementVolume() })
             } header: {
                 Text("长按进度")
-            } footer: {
-                Text("按住 ⌘Q 时，提示音持续上扬并渐强。")
             }
             Section("时长差异提示") {
                 Toggle("播放时长差异提示音", isOn: $preferences.durationCueEnabled)
@@ -81,9 +80,12 @@ private struct SoundVolumeControls: View {
                     .disabled(volume == 0)
                     .accessibilityLabel("试听" + title)
             }
-            Button("恢复默认", action: reset)
+            Button(action: reset) {
+                Label("恢复默认音量", systemImage: "arrow.counterclockwise")
+                    .labelStyle(.iconOnly)
+            }
                 .disabled(volume == defaultVolume)
-                .help("默认音量：" + defaultVolume.formatted(.percent.precision(.fractionLength(0))))
+                .help("恢复默认音量（" + defaultVolume.formatted(.percent.precision(.fractionLength(0))) + "）")
                 .accessibilityLabel("恢复" + title + "默认音量")
         }
         .accessibilityElement(children: .contain)

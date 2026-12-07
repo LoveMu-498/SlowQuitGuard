@@ -1,10 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// Swift reimplementation of SlowQuitApps (2026-10-30).
-// Reference: https://github.com/dteoh/SlowQuitApps
-// Upstream copyright (C) 2020 Douglas Teoh.
-// Copyright (C) 2026 SlowQuitGuard contributors.
-// See NOTICE and LICENSE for attribution and terms.
-
 public struct ApplicationIdentity: Equatable, Sendable {
     public let processID: Int32
     public let bundleID: String
@@ -76,6 +69,14 @@ public struct HoldSession: Equatable, Sendable {
         max(0, duration - max(0, now - startedAt))
     }
 
+    // Half the shortest configurable hold. A long scheduling gap cannot
+    // establish that the keys stayed down, even if they are down again now.
+    private static let maximumObservationGap = HoldDuration.range.lowerBound / 2
+
+    fileprivate func canVerify(at now: Double, lastObservedAt: Double) -> Bool {
+        now >= lastObservedAt && now - lastObservedAt <= Self.maximumObservationGap
+    }
+
     public func remainingTenths(at now: Double) -> Int {
         let seconds = remaining(at: now)
         guard seconds > 0 else { return 0 }
@@ -93,12 +94,22 @@ public struct HoldStateMachine: Sendable {
     public private(set) var phase: Phase = .idle
     public private(set) var appSwitcherActive = false
     private var releaseObserved = false
+    private var lastHoldObservation = 0.0
+    private var adjustmentKey: UInt16?
 
     public init() {}
 
     public var hold: HoldSession? {
         if case let .holding(session) = phase { return session }
         return nil
+    }
+
+    public func needsTargetForKeyDown(_ keyCode: UInt16) -> Bool {
+        switch phase {
+        case .idle: true
+        case .holding: false
+        case let .waitingForRelease(key): releaseObserved && key == keyCode
+        }
     }
 
     /// Returns true only for a Q event whose delivery this machine owns.
@@ -138,7 +149,9 @@ public struct HoldStateMachine: Sendable {
             guard enabled, !appSwitcherActive,
                   input.kind == .down, input.modifiers == [.command],
                   qKeyCodes.contains(input.keyCode), let target else { return false }
-            guard !input.isRepeat else {
+            // A rule can own the shortcut even when the process lifetime is
+            // unavailable. Drain that press without arming a quit request.
+            guard !input.isRepeat, target.identity.launchTime != nil else {
                 phase = .waitingForRelease(input.keyCode)
                 return true
             }
@@ -147,6 +160,7 @@ public struct HoldStateMachine: Sendable {
                 startedAt: now, duration: min(HoldDuration.range.upperBound, max(HoldDuration.range.lowerBound, duration)),
                 globalDuration: globalDuration
             ))
+            lastHoldObservation = now
             return true
 
         case let .holding(session):
@@ -175,10 +189,46 @@ public struct HoldStateMachine: Sendable {
         }
     }
 
+    /// Only the exact hold that requested adjustment can be taken off the quit path.
+    public mutating func cancelForAdjustment(_ session: HoldSession, consuming keyCode: UInt16? = nil) -> Bool {
+        guard hold == session else { return false }
+        cancel()
+        if let keyCode { adjustmentKey = keyCode }
+        return true
+    }
+
+    public mutating func consumeAdjustmentKey(_ keyCode: UInt16, kind: KeyInput.Kind) -> Bool {
+        guard keyCode == adjustmentKey, kind != .modifiersChanged else { return false }
+        if kind == .up { adjustmentKey = nil }
+        return true
+    }
+
     public mutating func connectionInterrupted() {
         cancel()
+        adjustmentKey = nil
         releaseObserved = false
         appSwitcherActive = false
+    }
+
+    public mutating func observeKeyAlreadyHeldOnConnection(_ key: UInt16) {
+        guard phase == .idle else { return }
+        phase = .waitingForRelease(key)
+        releaseObserved = false
+    }
+
+    public mutating func observeCommandRelease() {
+        appSwitcherActive = false
+    }
+
+    /// A missed observation invalidates this press, including its remaining repeats.
+    public mutating func checkContinuity(at now: Double) -> Bool {
+        guard let hold else { return false }
+        guard hold.canVerify(at: now, lastObservedAt: lastHoldObservation) else {
+            cancel()
+            return false
+        }
+        lastHoldObservation = now
+        return true
     }
 
     public var ownedKey: UInt16? {

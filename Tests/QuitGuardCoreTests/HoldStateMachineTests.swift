@@ -23,6 +23,44 @@ private func send(
     #expect(machine.approveIfDue(now: 12, target: app, shortcutStillHeld: false, enabled: true) == nil)
 }
 
+@Test func adjustmentDisarmsTheExactHoldAndDrainsTheClaimedKeys() throws {
+    var machine = HoldStateMachine()
+    let e: UInt16 = 14
+    let unrelated: UInt16 = 15
+    let idleE = machine.consumeAdjustmentKey(e, kind: .down)
+    #expect(!idleE)
+    #expect(send(&machine))
+    let hold = try #require(machine.hold)
+    let cancelled = machine.cancelForAdjustment(hold, consuming: e)
+    #expect(cancelled)
+    #expect(machine.phase == .waitingForRelease(q))
+    #expect(machine.approveIfDue(now: 11, target: app, shortcutStillHeld: true, enabled: true) == nil)
+    let repeatingE = machine.consumeAdjustmentKey(e, kind: .down)
+    let otherKey = machine.consumeAdjustmentKey(unrelated, kind: .down)
+    #expect(repeatingE)
+    #expect(!otherKey)
+    #expect(send(&machine, .up, time: 11.1))
+    let releaseE = machine.consumeAdjustmentKey(e, kind: .up)
+    let freshE = machine.consumeAdjustmentKey(e, kind: .down)
+    #expect(releaseE)
+    #expect(!freshE)
+    #expect(send(&machine, time: 11.2))
+    let stale = machine.cancelForAdjustment(hold)
+    #expect(!stale)
+    #expect(machine.hold?.startedAt == 11.2)
+}
+
+@Test func adjustmentCannotReplaceARetiredQuitApproval() throws {
+    var machine = HoldStateMachine()
+    #expect(send(&machine))
+    let hold = try #require(machine.hold)
+    #expect(machine.approveIfDue(now: 11, target: app, shortcutStillHeld: true, enabled: true) == hold)
+    let cancelled = machine.cancelForAdjustment(hold, consuming: 14)
+    #expect(!cancelled)
+    let unrelatedE = machine.consumeAdjustmentKey(14, kind: .down)
+    #expect(!unrelatedE)
+}
+
 @Test func deadlineWorksWithoutAnyRepeatEvents() {
     var machine = HoldStateMachine()
     #expect(send(&machine))
@@ -185,6 +223,18 @@ func otherCommandCombinationsPassThrough(extra: KeyModifiers) {
     #expect(machine.hold?.startedAt == 30)
 }
 
+@Test func reconnectingMidPressDrainsEvenUnmarkedRepeatsUntilAFreshPress() {
+    var machine = HoldStateMachine()
+    machine.connectionInterrupted()
+    machine.observeKeyAlreadyHeldOnConnection(q)
+    #expect(send(&machine, time: 20))
+    #expect(machine.hold == nil)
+    #expect(machine.approveIfDue(now: 22, target: app, shortcutStillHeld: true, enabled: true) == nil)
+    #expect(send(&machine, .up, time: 23))
+    #expect(send(&machine, time: 24))
+    #expect(machine.approveIfDue(now: 25, target: app, shortcutStillHeld: true, enabled: true) != nil)
+}
+
 @Test func appSwitcherQIsLeftToTheSystem() {
     var machine = HoldStateMachine()
     #expect(!send(&machine, key: 48))
@@ -192,6 +242,46 @@ func otherCommandCombinationsPassThrough(extra: KeyModifiers) {
     #expect(!send(&machine, .up))
     #expect(!send(&machine, .modifiersChanged, key: 55, modifiers: []))
     #expect(send(&machine, time: 20))
+}
+
+@Test func missedCommandReleaseCanBeReconciledAfterLeavingTheSwitcher() {
+    var machine = HoldStateMachine()
+    #expect(!send(&machine, key: 48))
+    #expect(!send(&machine))
+    machine.observeCommandRelease()
+    #expect(send(&machine))
+    #expect(machine.hold?.target == app)
+}
+
+@Test func lateObservationsCannotCertifyAContinuousHold() {
+    var machine = HoldStateMachine()
+    #expect(machine.needsTargetForKeyDown(q))
+    #expect(send(&machine))
+    #expect(!machine.needsTargetForKeyDown(q))
+    let continuous = machine.checkContinuity(at: 10.1)
+    #expect(continuous)
+    let interrupted = machine.checkContinuity(at: 10.6)
+    #expect(!interrupted)
+    #expect(machine.hold == nil)
+    #expect(!machine.needsTargetForKeyDown(q))
+    #expect(send(&machine, time: 12, repeating: true))
+    #expect(machine.approveIfDue(now: 12, target: app, shortcutStillHeld: true, enabled: true) == nil)
+    machine.observePhysicalRelease(of: q)
+    #expect(machine.needsTargetForKeyDown(q))
+    #expect(send(&machine, time: 13))
+    #expect(machine.approveIfDue(now: 14, target: app, shortcutStillHeld: true, enabled: true) != nil)
+}
+
+@Test func delayedApprovalStillWorksWhileTheSamePressIsContinuouslyObserved() {
+    var machine = HoldStateMachine()
+    #expect(send(&machine))
+    for tick in 1...24 {
+        let continuous = machine.checkContinuity(at: 10 + Double(tick) / 20)
+        #expect(continuous)
+    }
+    let stillValid = machine.checkContinuity(at: 11.26)
+    #expect(stillValid)
+    #expect(machine.approveIfDue(now: 11.26, target: app, shortcutStillHeld: true, enabled: true) != nil)
 }
 
 @Test func escapeCancelsButIsNotConsumed() {

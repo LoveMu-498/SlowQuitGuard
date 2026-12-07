@@ -1,37 +1,36 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// Swift reimplementation of SlowQuitApps (2026-10-30).
-// Reference: https://github.com/dteoh/SlowQuitApps
-// Upstream copyright (C) 2020 Douglas Teoh.
-// Copyright (C) 2026 SlowQuitGuard contributors.
-// See NOTICE and LICENSE for attribution and terms.
-
 import Carbon.HIToolbox
 import Foundation
 
 enum KeyboardLayoutResolver {
-    static func qKeyCodes() -> Set<UInt16> {
+    static func qKeyCodes() -> Set<UInt16> { keyCodes(for: 0x51, fallback: UInt16(kVK_ANSI_Q)) }
+
+    static func eKeyCodes() -> Set<UInt16> { keyCodes(for: 0x45, fallback: UInt16(kVK_ANSI_E)) }
+
+    private static func keyCodes(for uppercase: UniChar, fallback: UInt16) -> Set<UInt16> {
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
               let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
-            return [UInt16(kVK_ANSI_Q)]
+            return [fallback]
         }
         let data = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
-        guard let bytes = CFDataGetBytePtr(data) else { return [UInt16(kVK_ANSI_Q)] }
+        defer { withExtendedLifetime((source, data)) {} }
+        guard CFDataGetLength(data) >= MemoryLayout<UCKeyboardLayout>.size,
+              let bytes = CFDataGetBytePtr(data) else { return [fallback] }
         let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+        let keyboardType = UInt32(LMGetKbdType())
+        var characters = [UniChar](repeating: 0, count: 8)
         var matches: Set<UInt16> = []
         for code: UInt16 in 0..<128 {
             var deadKeyState: UInt32 = 0
             var length = 0
-            var characters = [UniChar](repeating: 0, count: 8)
             let status = UCKeyTranslate(
                 layout, code, UInt16(kUCKeyActionDown), UInt32(cmdKey >> 8),
-                UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                keyboardType, OptionBits(kUCKeyTranslateNoDeadKeysMask),
                 &deadKeyState, characters.count, &length, &characters
             )
-            if status == noErr,
-               String(utf16CodeUnits: characters, count: length).lowercased() == "q" {
+            if status == noErr, length == 1, characters[0] == uppercase || characters[0] == uppercase + 32 {
                 matches.insert(code)
             }
         }
-        return matches.isEmpty ? [UInt16(kVK_ANSI_Q)] : matches
+        return matches.isEmpty ? [fallback] : matches
     }
 }

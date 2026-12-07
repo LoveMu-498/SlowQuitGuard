@@ -19,6 +19,8 @@ final class FeedbackSoundService {
     private var encouragementSession: HoldSession?
     private var latestHoldSession: HoldSession?
     private var finishedSession: HoldSession?
+    private var nativePlayer: NativeFeedbackSoundPlayer?
+    private var holdTrace: SlowHoldTrace?
 
     init(playSound: @escaping (FeedbackTone, Double) -> Void, stopSound: @escaping () -> Void = {},
          playEncouragement: @escaping (Double, Double, Double) -> Void = { _, _, _ in },
@@ -39,16 +41,19 @@ final class FeedbackSoundService {
 
     static func live() -> FeedbackSoundService {
         let player = NativeFeedbackSoundPlayer()
-        return FeedbackSoundService(playSound: { player.play($0, volume: $1) }, stopSound: { player.stop() },
+        player.prepareResources()
+        let service = FeedbackSoundService(playSound: { player.play($0, volume: $1) }, stopSound: { player.stop() },
             playEncouragement: { player.playEncouragement(duration: $0, elapsed: $1, volume: $2) },
             setEncouragementVolume: { player.setEncouragementVolume($0) },
             stopEncouragement: { player.stopEncouragement() },
             playDurationCue: { player.playDurationCue($0, volume: $1, completion: $2) },
             stopDurationCue: { player.stopDurationCue() })
+        service.nativePlayer = player
+        return service
     }
 
     func updateHold(_ presentation: HoldPresentation?, enabled: Bool, volume: Double, now: Double,
-                    durationCueVolume: Double = 0) {
+                    durationCueVolume: Double = 0, trace: SlowHoldTrace? = nil) {
         let previousHold = latestHoldSession
         if case let .holding(session) = presentation { latestHoldSession = session }
         encouragementVolume = enabled ? volume : 0
@@ -56,18 +61,22 @@ final class FeedbackSoundService {
         guard case let .holding(session) = presentation,
               session != finishedSession,
               now >= session.startedAt, now < session.startedAt + session.duration else {
+            holdTrace = nil
             endDurationCue()
             endEncouragement()
             return
         }
+        holdTrace = trace?.session == session ? trace : nil
         if previousHold != session {
             endDurationCue()
             if durationCueVolume > 0, session.durationRelation != .standard {
                 endEncouragement()
                 stopSound()
                 durationCueSession = session
-                let started = playDurationCue(session.durationRelation, durationCueVolume) { [weak self] in
-                    self?.durationCueFinished(for: session)
+                let started = trackPlayback(.openingSoundCall, trace: holdTrace, expectedBy: session.startedAt) {
+                    playDurationCue(session.durationRelation, durationCueVolume) { [weak self] in
+                        self?.durationCueFinished(for: session)
+                    }
                 }
                 if started { return }
                 durationCueSession = nil
@@ -77,7 +86,7 @@ final class FeedbackSoundService {
         startEncouragement(for: session, now: now)
     }
 
-    private func startEncouragement(for session: HoldSession, now: Double) {
+    private func startEncouragement(for session: HoldSession, now: Double, afterCue: Bool = false) {
         guard encouragementVolume > 0, now >= session.startedAt, now < session.startedAt + session.duration else {
             endEncouragement()
             return
@@ -87,16 +96,18 @@ final class FeedbackSoundService {
         endEncouragement()
         stopSound()
         encouragementSession = session
-        playEncouragement(session.duration, now - session.startedAt, encouragementVolume)
+        trackPlayback(.encouragementSoundCall, trace: holdTrace, expectedBy: afterCue ? now : session.startedAt) {
+            playEncouragement(session.duration, now - session.startedAt, encouragementVolume)
+        }
     }
 
     private func durationCueFinished(for session: HoldSession) {
         guard durationCueSession == session else { return }
         durationCueSession = nil
-        startEncouragement(for: session, now: now())
+        startEncouragement(for: session, now: now(), afterCue: true)
     }
 
-    func handle(_ event: HoldFeedback?, preferences: FeedbackPreferences, now: Double) {
+    func handle(_ event: HoldFeedback?, preferences: FeedbackPreferences, now: Double, trace: SlowHoldTrace? = nil) {
         guard let event, event.sequence > lastSequence else { return }
         lastSequence = event.sequence
         // Snapshots retain the previous outcome. A newer hold owns the audio now,
@@ -107,12 +118,23 @@ final class FeedbackSoundService {
         endDurationCue()
         endEncouragement()
         let preference = preferences[event.kind]
+        let maximumAge = event.kind == .failure ? HoldPresentation.failureDisplayTime : HoldPresentation.completionDisplayTime
         guard preference.enabled, preference.volume > 0,
-              now >= event.occurredAt, now - event.occurredAt <= 1,
+              now >= event.occurredAt, now - event.occurredAt <= maximumAge,
               now >= nextAllowedTime || (event.kind == .failure && lastPlayedKind != .failure) else { return }
-        playSound(preference.tone, preference.volume)
+        trackPlayback(.outcomeSoundCall, trace: trace, expectedBy: event.occurredAt) {
+            playSound(preference.tone, preference.volume)
+        }
         lastPlayedKind = event.kind
         nextAllowedTime = now + (event.kind == .failure ? 0.5 : 0.15)
+    }
+
+    private func trackPlayback<Result>(_ stage: SlowHoldTrace.Stage, trace: SlowHoldTrace?, expectedBy: Double,
+                                       play: () -> Result) -> Result {
+        guard let trace, let nativePlayer else { return play() }
+        nativePlayer.willPlay = { trace.mark(stage, expectedBy: expectedBy) }
+        defer { nativePlayer.willPlay = nil }
+        return play()
     }
 
     func preview(_ preference: FeedbackSoundPreference) {
@@ -137,6 +159,12 @@ final class FeedbackSoundService {
     }
 
     func stop() {
+        lastSequence = 0
+        nextAllowedTime = -.infinity
+        lastPlayedKind = nil
+        latestHoldSession = nil
+        finishedSession = nil
+        holdTrace = nil
         encouragementSession = nil
         endDurationCue()
         stopEncouragement()
@@ -158,19 +186,41 @@ final class FeedbackSoundService {
 
 @MainActor
 private final class NativeFeedbackSoundPlayer: NSObject, NSSoundDelegate {
+    var willPlay: (() -> Void)?
+    private var recordings: [String: Data] = [:]
     private var currentSound: NSSound?
     private var encouragementSound: NSSound?
     private var durationSound: NSSound?
     private var durationSoundCompletion: (() -> Void)?
 
+    func prepareResources() {
+        Task.detached(priority: .utility) { [weak self] in
+            var data: [String: Data] = [:]
+            for url in Bundle.main.urls(forResourcesWithExtension: "wav", subdirectory: "Sounds") ?? [] {
+                data[url.deletingPathExtension().lastPathComponent] = try? Data(contentsOf: url)
+            }
+            await self?.setRecordings(data)
+        }
+    }
+
+    private func setRecordings(_ data: [String: Data]) { recordings = data }
+
+    private func loadSound(_ name: String) -> NSSound? {
+        if let data = recordings[name] { return NSSound(data: data) }
+        guard let url = Bundle.main.url(forResource: name, withExtension: "wav", subdirectory: "Sounds") else {
+            return nil
+        }
+        return NSSound(contentsOf: url, byReference: false)
+    }
+
     func play(_ tone: FeedbackTone, volume: Double) {
         stopEncouragement()
         stopDurationCue()
-        guard let url = Bundle.main.url(forResource: tone.resourceName, withExtension: "wav", subdirectory: "Sounds"),
-              let sound = NSSound(contentsOf: url, byReference: false) else { return }
+        guard let sound = loadSound(tone.resourceName) else { return }
         currentSound?.stop()
         sound.volume = Float(volume)
         currentSound = sound
+        willPlay?()
         sound.play()
     }
 
@@ -183,11 +233,13 @@ private final class NativeFeedbackSoundPlayer: NSObject, NSSoundDelegate {
     func playDurationCue(_ relation: HoldDurationRelation, volume: Double, completion: @escaping () -> Void) -> Bool {
         stop()
         stopEncouragement()
-        guard let data = HoldDurationCue.waveData(for: relation), let sound = NSSound(data: data) else { return false }
+        guard let name = HoldDurationCue.resourceName(for: relation),
+              let sound = loadSound(name) else { return false }
         sound.volume = Float(volume)
         sound.delegate = self
         durationSound = sound
         durationSoundCompletion = completion
+        willPlay?()
         guard sound.play() else {
             stopDurationCue()
             return false
@@ -215,18 +267,24 @@ private final class NativeFeedbackSoundPlayer: NSObject, NSSoundDelegate {
     func playEncouragement(duration: Double, elapsed: Double, volume: Double) {
         stop()
         stopEncouragement()
-        let preparationStarted = ProcessInfo.processInfo.systemUptime
-        guard let sound = NSSound(data: EncouragementCue.waveData(duration: duration)) else { return }
-        let offset = elapsed + ProcessInfo.processInfo.systemUptime - preparationStarted
-        guard offset >= 0, offset < duration else { return }
+        let holdStarted = ProcessInfo.processInfo.systemUptime - elapsed
+        guard volume > 0, elapsed >= 0, elapsed < duration,
+              let name = EncouragementCue.resourceName(for: duration),
+              let sound = loadSound(name) else { return }
+        let offset = ProcessInfo.processInfo.systemUptime - holdStarted
+        guard offset < min(duration, sound.duration) else { return }
         sound.volume = Float(volume)
-        sound.loops = false
         sound.currentTime = offset
-        encouragementSound = sound
-        sound.play()
+        willPlay?()
+        if sound.play() { encouragementSound = sound }
     }
 
-    func setEncouragementVolume(_ volume: Double) { encouragementSound?.volume = Float(volume) }
+    func setEncouragementVolume(_ volume: Double) {
+        encouragementSound?.volume = Float(volume)
+    }
 
-    func stopEncouragement() { encouragementSound?.stop(); encouragementSound = nil }
+    func stopEncouragement() {
+        encouragementSound?.stop()
+        encouragementSound = nil
+    }
 }

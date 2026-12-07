@@ -32,6 +32,8 @@ mkdir -p "$ROOT_DIR/.build/tmp" "$ROOT_DIR/.build/ModuleCache" "$ROOT_DIR/build/
 export TMPDIR="$ROOT_DIR/.build/tmp/"
 export CLANG_MODULE_CACHE_PATH="$ROOT_DIR/.build/ModuleCache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$ROOT_DIR/.build/ModuleCache"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+DEPLOYMENT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$ROOT_DIR/Resources/Info.plist")"
 
 # Only stop this project's executable; an installed copy or another project is
 # not a target for this script.
@@ -48,7 +50,8 @@ done < <(pgrep -x "$APP_NAME" || true)
 
 SWIFT_ARGS=(--package-path "$ROOT_DIR" --scratch-path "$ROOT_DIR/.build"
   --cache-path "$ROOT_DIR/.build/cache" --config-path "$ROOT_DIR/.build/config"
-  --security-path "$ROOT_DIR/.build/security" -c "$CONFIGURATION" -j 4)
+  --security-path "$ROOT_DIR/.build/security" -c "$CONFIGURATION" -j 4
+  -Xlinker -platform_version -Xlinker macos -Xlinker "$DEPLOYMENT_VERSION" -Xlinker "$SDK_VERSION")
 
 xcrun swift build "${SWIFT_ARGS[@]}" 2>&1 | tee "$ROOT_DIR/build/logs/build-$CONFIGURATION.log"
 BIN_DIR="$(xcrun swift build "${SWIFT_ARGS[@]}" --show-bin-path)"
@@ -70,7 +73,11 @@ if [[ "$CONFIGURATION" == "release" ]]; then
 fi
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 mkdir -p "$APP_BUNDLE/Contents/Resources/Sounds"
-for cue in softRise softTap lowDouble; do
+CUES=(softRise softTap lowDouble durationShorter durationLonger)
+for tenths in {5..30}; do
+  CUES+=("encouragement-$tenths")
+done
+for cue in "${CUES[@]}"; do
   cp "$ROOT_DIR/Resources/Sounds/$cue.wav" "$APP_BUNDLE/Contents/Resources/Sounds/$cue.wav"
 done
 

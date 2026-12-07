@@ -1,12 +1,24 @@
 import AppKit
+import AVFoundation
 import Foundation
 import QuitGuardCore
 import Testing
 @testable import SlowQuitGuard
 
+enum SoundTestResources {
+    static func url(_ name: String) -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Sounds/\(name).wav")
+    }
+}
+
 @Suite(.serialized)
 @MainActor
 struct EncouragementSoundTests {
+    private let sampleRate = 22_050.0
     private var session: HoldSession {
         .init(target: .init(identity: .init(processID: 99, bundleID: "test.editor"), name: "编辑器"),
               keyCode: 12, startedAt: 10, duration: 1.5)
@@ -119,11 +131,7 @@ struct EncouragementSoundTests {
 
     @Test(arguments: [0.5, 1.5, 3.0])
     func nativeWaveDecodesAndRisesContinuouslyWhileStayingQuiet(duration: Double) throws {
-        let sound = try #require(NSSound(data: EncouragementCue.waveData(duration: duration)))
-        #expect(abs(sound.duration - duration) < 1 / Double(EncouragementCue.sampleRate))
-        #expect(!sound.loops)
-        #expect(!sound.isPlaying)
-        let samples = EncouragementCue.samples(duration: duration).map { Double($0) / Double(Int16.max) }
+        let samples = try readSamples(duration: duration)
         #expect(samples.first == 0)
         #expect(abs(samples.last ?? 1) < 0.001)
         #expect((samples.map(abs).max() ?? 1) <= 0.361)
@@ -173,8 +181,8 @@ struct EncouragementSoundTests {
         #expect(adjusted.last == 0.44)
     }
 
-    @Test func aRisingPartialContinuesAcrossTheFirstSpectralCycle() {
-        let samples = EncouragementCue.samples(duration: 3).map { Double($0) / Double(Int16.max) }
+    @Test func aRisingPartialContinuesAcrossTheFirstSpectralCycle() throws {
+        let samples = try readSamples(duration: 3)
         // Track an octave component before and after the spectrum cycles at
         // 1.5 seconds. The dominant register stays bounded as voices crossfade.
         for time in [0.2, 1.7] {
@@ -185,15 +193,31 @@ struct EncouragementSoundTests {
         }
     }
 
-    @Test func invalidDurationsCannotCreateUnboundedAudio() {
+    @Test func invalidDurationsDoNotSelectAnAsset() {
         for duration in [Double.nan, .infinity, -1, 0, 4] {
-            #expect(EncouragementCue.waveData(duration: duration).isEmpty)
+            #expect(EncouragementCue.resourceName(for: duration) == nil)
         }
+    }
+
+    @Test(arguments: HoldDuration.tenthsRange)
+    func playbackAssetExistsAtEverySupportedStep(tenths: Int) throws {
+        let duration = Double(tenths) / 10
+        let name = try #require(EncouragementCue.resourceName(for: duration))
+        #expect(name == "encouragement-\(tenths)")
+        let sound = try #require(NSSound(contentsOf: SoundTestResources.url(name), byReference: false))
+        #expect(abs(sound.duration - duration) < 1 / sampleRate)
+    }
+
+    @Test func olderFractionalPreferencesSelectTheNearestRecording() {
+        #expect(EncouragementCue.resourceName(for: 1.04) == "encouragement-10")
+        #expect(EncouragementCue.resourceName(for: 1.06) == "encouragement-11")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["SLOWQUITGUARD_PLAY_ENCOURAGEMENT"] == "1"))
     func nativeAudioPlaybackStartsAndStops() async throws {
-        let sound = try #require(NSSound(data: EncouragementCue.waveData(duration: 1.5)))
+        let name = try #require(EncouragementCue.resourceName(for: 1.5))
+        let url = SoundTestResources.url(name)
+        let sound = try #require(NSSound(contentsOf: url, byReference: false))
         sound.volume = Float(FeedbackPreferences.defaultEncouragementVolume)
         #expect(sound.play())
         defer { sound.stop() }
@@ -201,17 +225,34 @@ struct EncouragementSoundTests {
         #expect(sound.isPlaying)
         #expect(sound.stop())
         #expect(!sound.isPlaying)
-        sound.currentTime = 1
-        #expect(sound.play())
+        let bytes = try Data(contentsOf: url)
+        let resumed = try #require(NSSound(data: bytes))
+        resumed.volume = sound.volume
+        resumed.currentTime = 1
+        #expect(resumed.play())
+        defer { resumed.stop() }
         try await Task.sleep(for: .milliseconds(180))
-        #expect(sound.isPlaying)
+        #expect(resumed.isPlaying)
+        #expect(resumed.currentTime >= 1)
         try await Task.sleep(for: .milliseconds(500))
-        #expect(!sound.isPlaying)
+        #expect(!resumed.isPlaying)
+    }
+
+    private func readSamples(duration: Double) throws -> [Double] {
+        let name = try #require(EncouragementCue.resourceName(for: duration))
+        let file = try AVAudioFile(forReading: SoundTestResources.url(name))
+        #expect(file.processingFormat.sampleRate == sampleRate)
+        #expect(file.processingFormat.channelCount == 1)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+            frameCapacity: AVAudioFrameCount(file.length)))
+        try file.read(into: buffer)
+        let samples = try #require(buffer.floatChannelData?[0])
+        return (0..<Int(buffer.frameLength)).map { Double(samples[$0]) }
     }
 
     private func segment(_ samples: [Double], from: Double, length: Double) -> [Double] {
-        let start = Int((from * Double(EncouragementCue.sampleRate)).rounded())
-        let end = min(samples.count, Int(((from + length) * Double(EncouragementCue.sampleRate)).rounded()))
+        let start = Int((from * sampleRate).rounded())
+        let end = min(samples.count, Int(((from + length) * sampleRate).rounded()))
         return Array(samples[start..<end])
     }
 
@@ -224,7 +265,7 @@ struct EncouragementSoundTests {
         var imaginary = 0.0
         for (index, sample) in samples.enumerated() {
             let window = 0.5 - 0.5 * cos(2 * .pi * Double(index) / Double(samples.count - 1))
-            let angle = 2 * .pi * frequency * Double(index) / Double(EncouragementCue.sampleRate)
+            let angle = 2 * .pi * frequency * Double(index) / sampleRate
             real += sample * window * cos(angle)
             imaginary += sample * window * sin(angle)
         }
