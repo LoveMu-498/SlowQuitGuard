@@ -33,6 +33,168 @@ struct HoldOverlayVisualTests {
         #expect(abs(ring.displayedProgress - 0.35) < 0.001)
     }
 
+    @Test func silentHoldOnlyHighlightsTheCompletedPartOfThePerimeter() async throws {
+        _ = NSApplication.shared
+        let placement = OverlayScreenPlacement(visibleFrame: NSRect(x: -10000, y: -10000, width: 600, height: 400))
+        let overlay = HoldOverlayController(placementForTarget: { _ in placement }, refinePlacement: { _ in placement },
+                                            reduceMotion: { false })
+        overlay.onAdjust = { _ in }
+        overlay.warmUp()
+        defer { overlay.dismissImmediately() }
+        let hold = session(duration: 2)
+        overlay.present(.holding(hold), showsPerimeterProgress: true)
+        CATransaction.flush()
+        try await Task.sleep(for: .milliseconds(140))
+        let host = try #require(overlay.hostingView)
+        let ring = try #require(findRing(in: host))
+        let frame = try #require(overlay.displayedFrame)
+        #expect(ring.progressShape == .perimeter)
+        #expect(ring.bounds.width > 350)
+        let initialProgress = ring.displayedProgress
+        #expect(initialProgress > 0 && initialProgress < 0.25)
+        #expect(!hasFullyHighlightedPerimeter(ring))
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(ring.displayedProgress > initialProgress)
+        #expect(ring.displayedProgress < 0.5)
+        #expect(!hasFullyHighlightedPerimeter(ring))
+        #expect(overlay.displayedFrame == frame)
+    }
+
+    @Test func aFreshNearbyPositionSlidesBothWindowsAndKeepsThePerimeter() async throws {
+        _ = NSApplication.shared
+        let screen = CGRect(x: -10_000, y: -10_000, width: 1280, height: 720)
+        let initial = OverlayScreenPlacement(visibleFrame: screen)
+        let blocked = CGRect(x: screen.midX - 150, y: screen.minY + 240 - 35, width: 300, height: 70)
+        let updated = OverlayScreenPlacement(visibleFrame: screen, higherWindows: [blocked])
+        var requests = 0
+        let overlay = HoldOverlayController(placementForTarget: { _ in initial }, refinePlacement: { _ in
+            requests += 1
+            try? await Task.sleep(for: .milliseconds(65))
+            return updated
+        }, reduceMotion: { false })
+        overlay.onAdjust = { _ in }
+        overlay.warmUp()
+        defer { overlay.dismissImmediately() }
+
+        let hold = session(duration: 2)
+        overlay.present(.holding(hold))
+        let initialFrame = try #require(overlay.displayedFrame)
+        let initialButton = try #require(overlay.adjustmentFrame)
+        let host = try #require(overlay.hostingView)
+        let destination = updated.frame(for: initialFrame.size)
+        #expect(initialFrame == initial.frame(for: initialFrame.size))
+        #expect(!host.rootView.model.showsPerimeterProgress)
+        #expect(requests == 0)
+
+        var sawIntermediatePosition = false
+        let until = now + 0.7
+        while now < until, overlay.displayedFrame != destination {
+            try await Task.sleep(for: .milliseconds(12))
+            let frame = try #require(overlay.displayedFrame)
+            if frame != initialFrame && frame != destination {
+                let button = try #require(overlay.adjustmentFrame)
+                sawIntermediatePosition = true
+                #expect(abs((frame.midX - initialFrame.midX) - (button.midX - initialButton.midX)) < 1.1)
+                #expect(abs((frame.midY - initialFrame.midY) - (button.midY - initialButton.midY)) < 1.1)
+                #expect(host.rootView.model.showsPerimeterProgress)
+                #expect(overlay.displayedOpacity == 1)
+            }
+        }
+        #expect(sawIntermediatePosition)
+        #expect(overlay.displayedFrame == destination)
+        #expect(host.rootView.model.showsPerimeterProgress)
+        CATransaction.flush()
+        try await Task.sleep(for: .milliseconds(45))
+        let edge = try #require(findRing(in: host))
+        #expect(edge.progressShape == .perimeter)
+        #expect(abs(edge.displayedProgress - hold.progress(at: now)) < 0.12)
+        overlay.present(.holding(hold))
+        #expect(requests == 1)
+        overlay.present(.completed(hold))
+        #expect(!host.rootView.model.showsPerimeterProgress)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func aFarPositionFadesOrMovesDirectlyForReducedMotion(crossesScreens: Bool, reduceMotion: Bool) async throws {
+        _ = NSApplication.shared
+        let source = OverlayScreenPlacement(visibleFrame: CGRect(x: -10_000, y: -10_000, width: 1400, height: 900))
+        let obstruction = CGRect(x: source.visibleFrame.midX - 390, y: source.visibleFrame.minY + 300 - 200,
+                                 width: 780, height: 400)
+        let destination = crossesScreens ? OverlayScreenPlacement(visibleFrame: source.visibleFrame.offsetBy(dx: 1600, dy: 0))
+            : OverlayScreenPlacement(visibleFrame: source.visibleFrame, higherWindows: [obstruction])
+        let overlay = HoldOverlayController(placementForTarget: { _ in source }, refinePlacement: { _ in
+            try? await Task.sleep(for: .milliseconds(45))
+            return destination
+        }, reduceMotion: { reduceMotion })
+        defer { overlay.dismissImmediately() }
+
+        let hold = session(duration: 2)
+        overlay.present(.holding(hold))
+        let originalFrame = try #require(overlay.displayedFrame)
+        let destinationFrame = destination.frame(for: originalFrame.size)
+        let until = now + 0.7
+        var sawFade = false
+        repeat {
+            try await Task.sleep(for: .milliseconds(12))
+            sawFade = sawFade || overlay.displayedOpacity < 0.95
+            let frame = try #require(overlay.displayedFrame)
+            #expect(frame == originalFrame || frame == destinationFrame)
+        } while now < until && (overlay.displayedFrame != destinationFrame || overlay.displayedOpacity < 1)
+        #expect(sawFade == !reduceMotion)
+        #expect(overlay.displayedOpacity == 1)
+        #expect(overlay.displayedFrame == destinationFrame)
+        #expect(overlay.hostingView?.rootView.model.showsPerimeterProgress == true)
+    }
+
+    @Test func deferredPlacementCannotMoveAnEndedOrNearlyFinishedHold() async throws {
+        _ = NSApplication.shared
+        let source = OverlayScreenPlacement(visibleFrame: CGRect(x: -10_000, y: -10_000, width: 1400, height: 900))
+        let target = OverlayScreenPlacement(visibleFrame: source.visibleFrame.offsetBy(dx: 1600, dy: 0))
+        let overlay = HoldOverlayController(placementForTarget: { _ in source }, refinePlacement: { _ in
+            try? await Task.sleep(for: .milliseconds(65))
+            return target
+        }, reduceMotion: { false })
+        defer { overlay.dismissImmediately() }
+
+        overlay.present(.holding(session(duration: 1)))
+        try await Task.sleep(for: .milliseconds(15))
+        overlay.present(nil)
+        let short = session(duration: 0.5, elapsed: 0.34)
+        overlay.present(.holding(short))
+        let startedAt = try #require(overlay.displayedFrame)
+        try await Task.sleep(for: .milliseconds(110))
+        #expect(overlay.displayedFrame == startedAt)
+        #expect(overlay.hostingView?.rootView.model.showsPerimeterProgress == false)
+        overlay.present(nil)
+        #expect(!overlay.isVisible)
+        #expect(overlay.displayedOpacity == 1)
+    }
+
+    @Test func quickAdjustmentDuringFadeCancelsTheRelocation() async throws {
+        _ = NSApplication.shared
+        let source = OverlayScreenPlacement(visibleFrame: CGRect(x: -10_000, y: -10_000, width: 1400, height: 900))
+        let target = OverlayScreenPlacement(visibleFrame: source.visibleFrame.offsetBy(dx: 1600, dy: 0))
+        let overlay = HoldOverlayController(placementForTarget: { _ in source }, refinePlacement: { _ in target },
+                                            reduceMotion: { false })
+        overlay.onAdjust = { _ in }
+        overlay.warmUp()
+        defer { overlay.dismissImmediately() }
+        let hold = session(duration: 2)
+        overlay.present(.holding(hold))
+        let until = now + 0.4
+        while now < until && overlay.displayedOpacity > 0.95 { try await Task.sleep(for: .milliseconds(8)) }
+        #expect(overlay.displayedOpacity < 0.95)
+        #expect(overlay.frame(for: hold) == overlay.displayedFrame)
+        overlay.present(.adjusting(hold, frontmostPID: nil))
+        let next = session(duration: 0.5, elapsed: 0.35)
+        overlay.present(.holding(next))
+        let nextFrame = overlay.displayedFrame
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(overlay.displayedFrame == nextFrame)
+        #expect(overlay.displayedOpacity == 1)
+        #expect(overlay.adjustmentFrame != nil)
+    }
+
     @Test func terminalConfirmationSurvivesTargetClosureAndCannotHideTheNextHold() async throws {
         _ = NSApplication.shared
         let overlay = HoldOverlayController(screenFrame: NSRect(x: -10000, y: -10000, width: 600, height: 400))
@@ -55,12 +217,15 @@ struct HoldOverlayVisualTests {
         _ = NSApplication.shared
         let short = model(name: "Google Chrome")
         let long = model(name: "这是用于核对完整应用名称换行的较长应用名称，不应被省略号截断")
+        short.showsAdjustment = true
+        long.showsAdjustment = true
         let shortSize = NSHostingView(rootView: HoldOverlayView(model: short)).fittingSize
         let longSize = NSHostingView(rootView: HoldOverlayView(model: long)).fittingSize
         #expect(shortSize.width == 408)
         #expect(longSize.width == shortSize.width)
         #expect(longSize.height > shortSize.height)
-        #expect(shortSize.height >= 146)
+        #expect(shortSize.height >= HoldOverlayLayout.minimumPanelHeight)
+        #expect(shortSize.height < 146)
     }
 
     @Test func nativeOverlayStatesAndSoundControlsRenderWithoutKeyboardOrPlayback() async throws {
@@ -117,6 +282,32 @@ struct HoldOverlayVisualTests {
         }
     }
 
+    @Test func perimeterProgressRendersInLightAndDark() async throws {
+        _ = NSApplication.shared
+        for dark in [false, true] {
+            let value = model(name: "文本编辑")
+            value.targetIcon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit")
+                .map { NSWorkspace.shared.icon(forFile: $0.path) }
+            value.showsPerimeterProgress = true
+            value.showsAdjustment = true
+            try await render(HoldOverlayView(model: value),
+                             name: "hold-perimeter-\(dark ? "dark" : "light")", dark: dark)
+        }
+    }
+
+    private func findRing(in view: NSView) -> HoldRingTrack? {
+        if let ring = view as? HoldRingTrack { return ring }
+        return view.subviews.lazy.compactMap { findRing(in: $0) }.first
+    }
+
+    private func hasFullyHighlightedPerimeter(_ ring: HoldRingTrack) -> Bool {
+        let strokes = ring.layer?.sublayers?.compactMap { $0 as? CAShapeLayer } ?? []
+        return strokes.contains { layer in
+            let shown = layer.presentation() ?? layer
+            return shown.strokeEnd >= 0.99 && (shown.strokeColor?.alpha ?? 0) * CGFloat(shown.opacity) > 0.6
+        }
+    }
+
     private func model(name: String, phase: HoldOverlayPhase = .holding) -> HoldOverlayModel {
         let value = HoldOverlayModel()
         value.session = session(name: name, duration: 3, elapsed: phase == .completed ? 3 : 1.5)
@@ -150,8 +341,8 @@ struct HoldOverlayVisualTests {
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         var documentWindow: OverlayPreviewPanel?
         if nativeCapture && size == nil {
-            // Known backdrops inside and behind the owned window keep
-            // the material independent of the user's desktop.
+            // Match the real transparent HUD and supply a known backdrop in a
+            // separate passive window, so no user's desktop content is sampled.
             let document = OverlayPreviewPanel(contentRect: NSRect(origin: origin, size: chosenSize).insetBy(dx: -40, dy: -40),
                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             document.level = window.level
@@ -160,12 +351,12 @@ struct HoldOverlayVisualTests {
             document.contentView = OverlayDocumentBackdrop(frame: NSRect(origin: .zero, size: document.frame.size))
             document.orderFrontRegardless()
             documentWindow = document
-            let captureBackdrop = OverlayDocumentBackdrop(frame: hosted.frame)
-            captureBackdrop.addSubview(hosted)
-            window.isOpaque = true
-            window.backgroundColor = .windowBackgroundColor
+            let transparent = NSView(frame: hosted.frame)
+            transparent.addSubview(hosted)
+            window.isOpaque = false
+            window.backgroundColor = .clear
             window.hasShadow = false
-            window.contentView = captureBackdrop
+            window.contentView = transparent
         } else { window.contentView = background }
         window.setContentSize(chosenSize)
         window.orderFrontRegardless()
@@ -178,10 +369,30 @@ struct HoldOverlayVisualTests {
         if nativeCapture {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            // Capture only the test-owned window, never the desktop or other apps.
-            let prefix = size == nil ? "native-context-" : "native-"
-            process.arguments = ["-x", "-o", "-l\(window.windowNumber)",
-                output.appendingPathComponent(prefix + name + ".png").path]
+            if size == nil {
+                let info = try #require(CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window.windowNumber)) as? [[String: Any]])
+                let dictionary = try #require(info.first?[kCGWindowBounds as String] as? NSDictionary)
+                let bounds = try #require(CGRect(dictionaryRepresentation: dictionary))
+                let above = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, CGWindowID(window.windowNumber)) as? [[String: Any]] ?? []
+                let occluded = above.contains { item in
+                    guard (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != ProcessInfo.processInfo.processIdentifier,
+                          ((item[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0,
+                          (item[kCGWindowLayer as String] as? NSNumber)?.intValue != Int(CGWindowLevelForKey(.cursorWindow)),
+                          let raw = item[kCGWindowBounds as String] as? NSDictionary,
+                          let rect = CGRect(dictionaryRepresentation: raw) else { return false }
+                    return rect.intersects(bounds)
+                }
+                guard !occluded else {
+                    Issue.record("Preview is covered by another process; no region screenshot was taken.")
+                    return
+                }
+                let region = "\(Int(bounds.minX)),\(Int(bounds.minY)),\(Int(bounds.width)),\(Int(bounds.height))"
+                // This rectangle is completely covered by the known passive
+                // document window. Capture both layers for real backdrop glass.
+                process.arguments = ["-x", "-R" + region, output.appendingPathComponent("native-context-" + name + ".png").path]
+            } else {
+                process.arguments = ["-x", "-o", "-l\(window.windowNumber)", output.appendingPathComponent("native-" + name + ".png").path]
+            }
             try process.run()
             process.waitUntilExit()
             #expect(process.terminationStatus == 0)

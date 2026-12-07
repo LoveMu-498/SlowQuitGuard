@@ -11,6 +11,43 @@ struct PresentationTests {
     private static var now: Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
     private static let target = QuitTarget(identity: .init(processID: 123, bundleID: "test.editor"), name: "文本编辑")
 
+    @Test func aBusyMainActorReceivesOnlyTheLatestKeyboardSnapshot() async throws {
+        let hold = HoldSession(target: Self.target, keyCode: 12, startedAt: Self.now, duration: 1)
+        var received: [ServiceSnapshot] = []
+        let delivery = ServiceSnapshotDelivery { received.append($0) }
+        // The main actor stays occupied until the producer has processed release.
+        DispatchQueue(label: "test.keyboard").sync {
+            for revision in 1...1000 {
+                var snapshot = ServiceSnapshot()
+                snapshot.revision = UInt64(revision)
+                snapshot.holdPresentation = revision == 1000 ? nil : .holding(hold)
+                delivery.submit(snapshot)
+            }
+        }
+        #expect(received.isEmpty)
+        let deadline = Self.now + 2
+        while received.isEmpty && Self.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(received.map(\.revision) == [1000])
+        #expect(received.first?.holdPresentation == nil)
+    }
+
+    @Test func theHUDAndOutcomeAudioSkipExpiredFeedbackAfterAMainThreadStall() {
+        let hold = HoldSession(target: Self.target, keyCode: 12, startedAt: 10, duration: 1)
+        var snapshot = ServiceSnapshot()
+        snapshot.holdPresentation = .holding(hold)
+        #expect(snapshot.currentPresentation(at: 10.1) == .holding(hold))
+        #expect(snapshot.currentPresentation(at: 11.5) == nil)
+        snapshot.feedback = HoldFeedback(sequence: 1, kind: .success, session: hold, occurredAt: 11)
+        snapshot.holdPresentation = .completed(hold)
+        #expect(snapshot.currentPresentation(at: 11.1) == .completed(hold))
+        #expect(snapshot.currentPresentation(at: 11.5) == nil)
+        let sounds = FeedbackSoundService(playSound: { _, _ in Issue.record("Stale sound after a stall") })
+        sounds.handle(snapshot.feedback, preferences: .init(), now: 11.5)
+        snapshot.holdPresentation = .failed(hold, stoppedAt: 11)
+        #expect(snapshot.currentPresentation(at: 11.5) == snapshot.holdPresentation)
+        #expect(snapshot.currentPresentation(at: 12.5) == nil)
+    }
+
     @Test func continuousProgressUsesPresentationFramesAndDoesNotRestart() async throws {
         _ = NSApplication.shared
         let track = HoldRingTrack(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
@@ -78,67 +115,63 @@ struct PresentationTests {
 
     @Test func permissionAndApplicationScreensRenderWithoutStartingProtection() async throws {
         _ = NSApplication.shared
-        for (name, stage) in [("permission-checking", PermissionStage.checking), ("permission-required", .accessibility),
-                              ("permission-posting", .posting), ("permission-input", .inputMonitoring), ("permission-ready", .ready)] {
-            let access = PermissionAccess(accessibility: stage != .accessibility,
-                eventPosting: stage == .ready || stage == .inputMonitoring,
-                inputMonitoring: stage == .ready, inputMonitoringRequired: stage == .inputMonitoring)
-            try await render(PermissionGuideView(stage: stage, protectionPaused: false, openSettings: { _ in },
-                checkAndContinue: {}, close: {}, access: access),
-                size: permissionSize(stage: stage, access: access), name: name + "-0.3.1")
+        for (name, state) in [("checking", ProtectionState.starting), ("required", .accessibilityRequired),
+                              ("sending", .postingPermissionRequired), ("disconnected", .connectionFailed),
+                              ("ready", .ready)] {
+            let view = permissionView(state)
+            let size = NSHostingView(rootView: view).fittingSize
+            try await render(view, size: NSSize(width: PermissionGuideView.width, height: ceil(size.height)),
+                name: "permission-" + name)
         }
-        let protected = [StoredApplication(bundleID: "test.editor", name: "文本编辑", path: nil)]
-        let excluded = [StoredApplication(bundleID: "com.google.Chrome", name: "Google Chrome", path: nil)]
+        let editor = StoredApplication(bundleID: "test.editor", name: "文本编辑", path: nil)
+        let chrome = StoredApplication(bundleID: "com.google.Chrome", name: "Google Chrome", path: nil)
+        let activity = ApplicationActivity(running: [editor], recent: [.init(application: chrome, time: .now)],
+                                           foregroundID: editor.id)
+        let domain = "SlowQuitGuard.Presentation.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let model = ProtectionModel(defaults: defaults)
+        model.protectionMode = .whitelist
+        try await render(ApplicationManagementView(model: model, page: .applications, activity: .init()),
+            size: NSSize(width: 840, height: 540), name: "application-rules-empty")
+
+        model.setProtection(true, for: editor)
+        model.setProtection(false, for: chrome)
         for mode in ApplicationProtectionRules.Mode.allCases {
-            try await render(ApplicationRulesView(mode: .constant(mode), protectedApplications: protected,
-                excludedApplications: excluded, selectionMessage: nil, addApplications: { _ in },
-                setProtection: { _, _ in }, restoreDefault: { _ in }, manageDurations: {}),
-                size: NSSize(width: 840, height: 540), name: "application-rules-" + mode.rawValue + "-0.3.0")
+            model.protectionMode = mode
+            try await render(ApplicationManagementView(model: model, page: .applications, activity: activity),
+                size: NSSize(width: 840, height: 540), name: "application-rules-" + mode.rawValue)
         }
-        try await render(ApplicationRulesView(mode: .constant(.whitelist), protectedApplications: [],
-            excludedApplications: [], selectionMessage: nil, addApplications: { _ in },
-            setProtection: { _, _ in }, restoreDefault: { _ in }, manageDurations: {}),
-            size: NSSize(width: 840, height: 540), name: "application-rules-empty-0.3.0")
         let duplicateApplications = [
             StoredApplication(bundleID: "example.chat.personal", name: "微信", path: nil),
             StoredApplication(bundleID: "example.chat.work", name: "微信", path: nil),
             StoredApplication(bundleID: "example.editor", name: "文本编辑与一个名称较长的应用", path: nil)]
-        try await render(ApplicationRulesView(mode: .constant(.blacklist), protectedApplications: duplicateApplications,
-            excludedApplications: excluded, selectionMessage: nil, addApplications: { _ in },
-            setProtection: { _, _ in }, restoreDefault: { _ in }, manageDurations: {}),
-            size: NSSize(width: 680, height: 430), name: "application-rules-compact-dark-0.3.0", dark: true)
-        try await render(PermissionGuideView(stage: .posting, protectionPaused: false, openSettings: { _ in },
-            checkAndContinue: {}, close: {}, access: .init(accessibility: true, eventPosting: false, inputMonitoring: false),
-            lastCheckStillMissing: true), size: permissionSize(stage: .posting,
-                access: .init(accessibility: true, eventPosting: false, inputMonitoring: false), missing: true),
-            name: "permission-check-dark-0.3.1", dark: true)
+        for app in duplicateApplications { model.setProtection(true, for: app) }
+        try await render(ApplicationManagementView(model: model, page: .applications, activity: activity),
+            size: NSSize(width: 680, height: 430), name: "application-rules-compact-dark", dark: true)
+        model.saveDuration(17, for: chrome)
+        try await render(ApplicationManagementView(model: model, page: .durations, activity: activity),
+            size: NSSize(width: 680, height: 430), name: "application-durations-compact-dark", dark: true)
     }
 
     @Test func permissionWindowFitsEveryStateWithoutAFixedHeight() throws {
         _ = NSApplication.shared
-        for stage in [PermissionStage.checking, .accessibility, .posting, .inputMonitoring, .ready] {
-            let access = PermissionAccess(accessibility: stage != .accessibility,
-                eventPosting: stage == .ready || stage == .inputMonitoring,
-                inputMonitoring: stage == .ready, inputMonitoringRequired: stage == .inputMonitoring)
-            let hosted = NSHostingController(rootView: PermissionGuideView(stage: stage, protectionPaused: false,
-                openSettings: { _ in }, checkAndContinue: {}, close: {}, access: access,
-                lastCheckStillMissing: stage == .posting))
+        for state in [ProtectionState.starting, .accessibilityRequired, .postingPermissionRequired,
+                      .connectionFailed, .ready] {
+            let hosted = NSHostingController(rootView: permissionView(state))
             let window = PreviewPanel(contentViewController: hosted)
             defer { window.close() }
             PermissionGuideController.fitContent(of: window)
             let content = try #require(window.contentView)
             #expect(content.frame.width == PermissionGuideView.width)
-            #expect(content.frame.height >= 280 && content.frame.height < 500)
+            #expect(content.frame.height >= 100 && content.frame.height < 400)
             #expect(abs(content.frame.height - ceil(content.fittingSize.height)) < 1)
         }
     }
 
-    private func permissionSize(stage: PermissionStage, access: PermissionAccess, missing: Bool = false) -> NSSize {
-        let view = PermissionGuideView(stage: stage, protectionPaused: false, openSettings: { _ in },
-            checkAndContinue: {}, close: {}, access: access, lastCheckStillMissing: missing)
-        let hosted = NSHostingView(rootView: view)
-        let size = hosted.fittingSize
-        return NSSize(width: PermissionGuideView.width, height: ceil(size.height))
+    private func permissionView(_ state: ProtectionState) -> PermissionGuideView {
+        PermissionGuideView(state: state, appURL: URL(fileURLWithPath: "/Applications/SlowQuitGuard.app"),
+            openSettings: { true }, retry: {}, close: {})
     }
 
     private var output: URL {

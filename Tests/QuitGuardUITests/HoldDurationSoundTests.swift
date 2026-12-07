@@ -58,12 +58,12 @@ struct HoldDurationSoundTests {
     }
 
     @Test func cuesDecodeInNativeAudioAndAreDistinct() throws {
-        let shorter = try #require(HoldDurationCue.waveData(for: .shorter))
-        let longer = try #require(HoldDurationCue.waveData(for: .longer))
-        let warning = try #require(NSSound(data: shorter))
-        let encourage = try #require(NSSound(data: longer))
-        #expect(warning.duration > 0 && warning.duration < encourage.duration)
-        #expect(encourage.duration < 0.5)
-        #expect(HoldDurationCue.waveData(for: .standard) == nil)
+        let shorter = try #require(HoldDurationCue.resourceName(for: .shorter))
+        let longer = try #require(HoldDurationCue.resourceName(for: .longer))
+        let warning = try #require(NSSound(contentsOf: SoundTestResources.url(shorter), byReference: false))
+        let encourage = try #require(NSSound(contentsOf: SoundTestResources.url(longer), byReference: false))
+        #expect(abs(warning.duration - 0.12) < 0.0001)
+        #expect(abs(encourage.duration - 0.20) < 0.0001)
+        #expect(HoldDurationCue.resourceName(for: .standard) == nil)
     }
 }

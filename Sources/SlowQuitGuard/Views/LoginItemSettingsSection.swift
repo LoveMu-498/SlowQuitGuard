@@ -8,12 +8,13 @@ struct LoginItemSettingsSection: View {
             Toggle("登录时自动启动", isOn: $controller.isEnabled)
                 .disabled(controller.isChanging)
                 .help("登录 Mac 时自动打开 SlowQuitGuard。")
-            Text(controller.detail)
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             if let error = controller.errorMessage {
                 Text(error)
                     .font(.callout).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if controller.status == .requiresApproval {
+                Text(controller.detail)
+                    .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {

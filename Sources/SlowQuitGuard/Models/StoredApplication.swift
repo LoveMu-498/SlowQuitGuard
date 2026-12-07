@@ -1,13 +1,13 @@
 import Foundation
 
-struct StoredApplication: Codable, Identifiable, Equatable {
+struct StoredApplication: Codable, Identifiable, Equatable, Sendable {
     let bundleID: String
     let name: String
     let path: String?
     var id: String { bundleID }
 }
 
-struct ApplicationHoldDuration: Codable, Identifiable, Equatable {
+struct ApplicationHoldDuration: Codable, Identifiable, Equatable, Sendable {
     let application: StoredApplication
     let tenths: Int
 

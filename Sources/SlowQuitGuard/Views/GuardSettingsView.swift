@@ -1,64 +1,126 @@
+import AppKit
 import QuitGuardCore
 import SwiftUI
 
 struct GuardSettingsView: View {
     @Bindable var model: ProtectionModel
-    @State private var showsApplicationDurations = false
+
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        TabView(selection: $model.settingsTab) {
-            generalSettings
-                .tabItem { Label("通用", systemImage: "slider.horizontal.3") }
-                .tag(GuardSettingsTab.general)
-            applicationSettings
-                .tabItem { Label("应用保护", systemImage: "checkmark.square") }
-                .tag(GuardSettingsTab.applications)
-            SoundSettingsView(preferences: Binding(get: { model.soundSettings.preferences },
-                set: model.updateSoundPreferences), preview: model.previewSound,
-                previewEncouragement: model.previewEncouragement, previewDurationCue: model.previewDurationCue)
-                .tabItem { Label("声音", systemImage: "speaker.wave.2") }
-                .tag(GuardSettingsTab.sounds)
+        let palette = GuardPalette(scheme)
+        HStack(alignment: .top, spacing: 12) {
+            sidebar
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(8)
+                .frame(width: 146)
+                .modifier(GuardGlassSurface(shape: RoundedRectangle(cornerRadius: 17)))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("设置分类")
+            detail
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 17))
+                .background(palette.panel, in: RoundedRectangle(cornerRadius: 17))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 17).strokeBorder(palette.line.opacity(0.7))
+                        .allowsHitTesting(false)
+                }
         }
-        .frame(minWidth: 680, idealWidth: 840, minHeight: 500, idealHeight: 620)
-        .background(SettingsWindowAnchor(presenter: model.settingsWindow).frame(width: 0, height: 0))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
+        .padding(.top, 9)
+        .frame(minWidth: 700, minHeight: 485)
+        .background { GuardBackdrop() }
+        .tint(palette.accent)
+        .foregroundStyle(palette.ink)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().scaledToFit().frame(width: 18, height: 18)
+                    .accessibilityHidden(true)
+                Text("SlowQuitGuard").font(.caption.weight(.semibold)).fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 7)
+            ForEach(GuardSettingsTab.allCases, id: \.self) { tab in
+                GuardChoiceCard(selected: model.settingsTab == tab, onGlass: true, pointerFeedback: true) {
+                    model.settingsTab = tab
+                } content: {
+                    HStack(spacing: 7) {
+                        Image(systemName: tab.symbol).frame(width: 16).accessibilityHidden(true)
+                        Text(tab.title).fixedSize()
+                    }
+                    .font(.callout)
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch model.settingsTab {
+        case .general:
+            settingsPage(.general) { generalSettings }
+        case .applications:
+            ApplicationManagementView(model: model, page: .applications, activity: model.settingsActivity)
+        case .durations:
+            ApplicationManagementView(model: model, page: .durations, activity: model.settingsActivity)
+        case .sounds:
+            settingsPage(.sounds) {
+                SoundSettingsView(preferences: Binding(get: { model.soundSettings.preferences },
+                    set: model.updateSoundPreferences), preview: model.previewSound,
+                    previewEncouragement: model.previewEncouragement, previewDurationCue: model.previewDurationCue)
+            }
+        }
+    }
+
+    private func settingsPage<Content: View>(_ tab: GuardSettingsTab, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(tab.title)
+                .font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 12)
+            content()
+                .scrollContentBackground(.hidden)
+        }
     }
 
     private var generalSettings: some View {
         Form {
-            Section {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: model.displayState.symbol)
-                        .font(.system(size: 28))
-                        .foregroundStyle(model.displayState == .ready ? Color.accentColor : .secondary)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(model.displayState.title).font(.headline)
-                        Text(model.displayState.detail)
-                            .font(.callout).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.vertical, 4)
-                permissionAction
-            } header: {
-                Text("SlowQuitGuard")
-            }
-
-            LoginItemSettingsSection(controller: model.loginItem)
-
             Section("长按退出") {
-                Toggle("启用防误触保护", isOn: $model.enabled)
+                Toggle(isOn: $model.enabled) {
+                    Label("防误触保护", systemImage: model.displayState.symbol)
+                }
+                .help("仅保护键盘 ⌘Q。松开按键或切换 App 可取消长按。菜单和 Dock 退出仍可使用。")
+                .accessibilityHint("仅保护键盘 Command Q。松开按键可取消长按。")
+                switch model.displayState {
+                case .ready, .paused:
+                    EmptyView()
+                case .starting:
+                    Text(model.displayState.title).font(.callout).foregroundStyle(.secondary)
+                default:
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(model.displayState.title).font(.callout.weight(.semibold))
+                        Text(model.displayState.detail).font(.callout).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    permissionAction
+                }
                 Slider(value: $model.holdDuration, in: HoldDuration.range, step: HoldDuration.step) {
-                    Text("全局时长 " + model.durationLabel)
+                    LabeledContent("全局时长", value: model.durationLabel)
                 } minimumValueLabel: { Text("0.5 秒") }
                   maximumValueLabel: { Text("3 秒") }
                 .accessibilityLabel("全局时长")
                 .accessibilityValue(model.durationLabel)
-                Text("松开按键或切换应用可取消长按。")
-                    .font(.callout).foregroundStyle(.secondary)
             }
 
-            Section {
+            LoginItemSettingsSection(controller: model.loginItem)
+
+            Section("诊断") {
                 Button("修复保护", action: model.repairProtection)
                     .disabled(!model.enabled)
                     .help("重新连接键盘保护")
@@ -72,39 +134,20 @@ struct GuardSettingsView: View {
                         LabeledContent("最近恢复", value: reason)
                     }
                 }
+                ProtectionDiagnosticsView(report: .init(
+                    version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发构建",
+                    state: model.displayState, snapshot: model.snapshot,
+                    mode: model.protectionMode == .blacklist ? "默认保护（黑名单）" : "仅保护所选（白名单）"))
             }
-            ProtectionDiagnosticsView(report: .init(
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发构建",
-                state: model.displayState, snapshot: model.snapshot,
-                mode: model.protectionMode == .blacklist ? "默认保护（黑名单）" : "仅保护所选（白名单）"))
-            Text("仅保护键盘 ⌘Q，菜单和 Dock 退出不受影响。")
-                .font(.footnote).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
     }
 
-    private var applicationSettings: some View {
-        ApplicationRulesView(mode: $model.protectionMode,
-            protectedApplications: model.protectedApplications, excludedApplications: model.excludedApplications,
-            selectionMessage: model.applicationSelectionMessage,
-            addApplications: model.chooseApplications,
-            setProtection: { model.setProtection($0, for: $1) }, restoreDefault: model.restoreDefault,
-            manageDurations: { showsApplicationDurations = true })
-            .sheet(isPresented: $showsApplicationDurations) {
-                ApplicationHoldDurationSettings(model: model)
-            }
-    }
-
     @ViewBuilder private var permissionAction: some View {
         switch model.displayState {
-        case .accessibilityRequired:
-            Button("前往\(PermissionSettingsDestination.deviceControl.title)…", action: model.requestAccessibility)
-                .buttonStyle(.borderedProminent)
-        case .postingPermissionRequired:
-            Button("检查退出按键发送…", action: model.requestPostingPermission)
-                .buttonStyle(.borderedProminent)
-        case .connectionFailed(checkInputMonitoring: true):
-            Button("检查输入监控权限…", action: model.requestInputMonitoring)
+        case .accessibilityRequired, .postingPermissionRequired:
+            Button("权限引导…", action: model.permissions.showGuide)
+                .modifier(GuardGlassAction(prominent: true))
         default:
             EmptyView()
         }
