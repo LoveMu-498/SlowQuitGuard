@@ -6,6 +6,13 @@ macOS 原生菜单栏工具。误触时松手，确实想退出时按住，直�
 
 [下载公开版](https://github.com/LoveMu-498/SlowQuitGuard/releases/latest)　[开始使用](#开始使用)　[应用设置](#按应用设置保护)　[从源码构建](#从源码构建)
 
+<!-- capture-readme-demo -->
+## ⌘Q 长按保护演示
+
+[![演示视频封面](docs/media/slowquitguard-demo-preview.png)](https://github.com/user-attachments/assets/268c1036-34bb-44de-b69b-5d7a5a7fadd3)
+
+[观看演示](https://github.com/user-attachments/assets/268c1036-34bb-44de-b69b-5d7a5a7fadd3) · 用示例窗口展示提前松开取消、按住到进度环完成。录制使用原生浮岛组件和模拟目标，不拦截按键，也不退出真实应用。
+
 ## 只想关掉标签页，却退出了整个 Safari？
 
 本来想按 **Command+W（⌘W）** 关闭当前标签页，却碰到了旁边的 **Command+Q（⌘Q）**，浏览器连同所有窗口和标签页一起从眼前消失。
